@@ -59,9 +59,16 @@ module Audited
       #     end
       #
       def audited(options = {})
-        # don't allow multiple calls
-        return if included_modules.include?(Audited::Auditor::AuditedInstanceMethods)
+        audited? ? update_audited_options(options) : set_audit(options)
+      end
 
+      private
+
+      def audited?
+        included_modules.include?(Audited::Auditor::AuditedInstanceMethods)
+      end
+
+      def set_audit(options)
         extend Audited::Auditor::AuditedClassMethods
         include Audited::Auditor::AuditedInstanceMethods
 
@@ -69,10 +76,7 @@ module Audited
         class_attribute :audited_options, instance_writer: false
         attr_accessor :audit_version, :audit_comment
 
-        self.audited_options = options
-        normalize_audited_options
-
-        self.audit_associated_with = audited_options[:associated_with]
+        set_audited_options(options)
 
         if audited_options[:comment_required]
           validate :presence_of_audit_comment
@@ -100,10 +104,24 @@ module Audited
       def has_associated_audits
         has_many :associated_audits, as: :associated, class_name: Audited.audit_class.name
       end
+
+      def update_audited_options(new_options)
+        previous_audit_options = self.audited_options
+        set_audited_options(new_options)
+        self.reset_audited_columns
+      end
+
+      def set_audited_options(options)
+        self.audited_options = options
+        normalize_audited_options
+        self.audit_associated_with = audited_options[:associated_with]
+      end
     end
 
     module AuditedInstanceMethods
       REDACTED = "[REDACTED]"
+      REVISION_AUDIT_COLUMNS = [:version, :action, :audited_changes].freeze
+      private_constant :REVISION_AUDIT_COLUMNS
 
       # Temporarily turns off auditing while saving.
       def save_without_auditing
@@ -137,18 +155,26 @@ module Audited
 
       # Gets an array of the revisions available
       #
+      # Preload the full +:audits+ association for revision reads. To filter
+      # records by their audits, use +joins(:audits)+ with a separate +preload(:audits)+.
+      #
       #   user.revisions.each do |revision|
       #     user.name
       #     user.version
       #   end
       #
       def revisions(from_version = 1)
-        return [] unless audits.from_version(from_version).exists?
+        history = preloaded_revision_audits
+        unless history
+          return [] unless audits.from_version(from_version).exists?
 
-        all_audits = audits.select([:audited_changes, :version, :action]).to_a
-        targeted_audits = all_audits.select { |audit| audit.version >= from_version }
+          history = audits.select(REVISION_AUDIT_COLUMNS).to_a
+        end
 
-        previous_attributes = reconstruct_attributes(all_audits - targeted_audits)
+        previous_audits, targeted_audits = history.partition { |audit| audit.version < from_version }
+        return [] if targeted_audits.empty?
+
+        previous_attributes = reconstruct_attributes(previous_audits)
 
         targeted_audits.map do |audit|
           previous_attributes.merge!(audit.new_attributes)
@@ -157,17 +183,31 @@ module Audited
       end
 
       # Get a specific revision specified by the version number, or +:previous+
-      # Returns nil for versions greater than revisions count
+      # Returns nil for versions greater than the latest audit version.
       def revision(version)
-        if version == :previous || audits.last.version >= version
-          revision_with Audited.audit_class.reconstruct_attributes(audits_to(version))
+        unless version == :previous
+          available = if audits.loaded?
+            audits.target.any? { |audit| audit.persisted? && audit.version >= version }
+          else
+            audits.from_version(version).exists?
+          end
+          return unless available
         end
+
+        revision_with Audited.audit_class.reconstruct_attributes(audits_to(version))
       end
 
-      # Find the oldest revision recorded prior to the date/time provided.
+      # Find the latest revision as of the given date/time.
       def revision_at(date_or_time)
-        audits = self.audits.up_until(date_or_time)
-        revision_with Audited.audit_class.reconstruct_attributes(audits) unless audits.empty?
+        preloaded_audits = preloaded_revision_audits(:created_at) if date_or_time.acts_like?(:time)
+        history = if preloaded_audits
+          time = date_or_time.to_time
+          preloaded_audits.select { |audit| audit.created_at && audit.created_at <= time }
+        else
+          audits.up_until(date_or_time)
+        end
+
+        revision_with Audited.audit_class.reconstruct_attributes(history) unless history.empty?
       end
 
       # List of attributes that are audited.
@@ -191,7 +231,7 @@ module Audited
         combine_target.audited_changes = audits_to_combine.pluck(:audited_changes).reduce(&:merge)
         combine_target.comment = "#{combine_target.comment}\nThis audit is the result of multiple audits being combined."
 
-        transaction do
+        result = transaction do
           begin
             combine_target.save!
             audits_to_combine.unscope(:limit).where("version < ?", combine_target.version).delete_all
@@ -200,6 +240,13 @@ module Audited
             # both combining operations will be the same. Ignoring this error allows one of the combines to go through successfully.
           end
         end
+
+        if audits.loaded?
+          pending_audits = audits.target.select(&:new_record?)
+          audits.reset
+          audits.target.concat(pending_audits)
+        end
+        result
       end
 
       protected
@@ -315,19 +362,32 @@ module Audited
       end
 
       def rails_below?(rails_version)
-        Gem::Version.new(Rails::VERSION::STRING) < Gem::Version.new(rails_version)
+        ::ActiveRecord.version < Gem::Version.new(rails_version)
       end
 
       def audits_to(version = nil)
+        history = preloaded_revision_audits
         if version == :previous
           version = if audit_version
             audit_version - 1
           else
-            previous = audits.descending.offset(1).first
-            previous ? previous.version : 1
+            previous = history ? history[-2] : audits.descending.offset(1).first
+            previous&.version || 1
           end
         end
-        audits.to_version(version)
+        return audits.to_version(version) unless history
+
+        history.select { |audit| audit.version <= version }
+      end
+
+      def preloaded_revision_audits(*additional_columns)
+        return unless audits.loaded?
+
+        columns = REVISION_AUDIT_COLUMNS + additional_columns
+        history = audits.target.select(&:persisted?)
+        return unless history.all? { |audit| columns.all? { |column| audit.has_attribute?(column) } }
+
+        history.sort_by(&:version)
       end
 
       def audit_create
@@ -384,11 +444,23 @@ module Audited
       end
 
       def combine_audits_if_needed
-        max_audits = audited_options[:max_audits]
+        max_audits = evaluate_max_audits
+
         if max_audits && (extra_count = audits.count - max_audits) > 0
           audits_to_combine = audits.limit(extra_count + 1)
           combine_audits(audits_to_combine)
         end
+      end
+
+      def evaluate_max_audits
+        max_audits = case (option = audited_options[:max_audits])
+        when Proc then option.call
+        when Symbol then send(option)
+        else
+          option
+        end
+
+        Integer(max_audits).abs if max_audits
       end
 
       def require_comment
@@ -502,8 +574,7 @@ module Audited
         audited_options[:on] = ([:create, :update, :touch, :destroy] - Audited.ignored_default_callbacks) if audited_options[:on].empty?
         audited_options[:only] = Array.wrap(audited_options[:only]).map(&:to_s)
         audited_options[:except] = Array.wrap(audited_options[:except]).map(&:to_s)
-        max_audits = audited_options[:max_audits] || Audited.max_audits
-        audited_options[:max_audits] = Integer(max_audits).abs if max_audits
+        audited_options[:max_audits] ||= Audited.max_audits
       end
 
       def calculate_non_audited_columns
@@ -518,6 +589,11 @@ module Audited
 
       def class_auditing_enabled
         Audited.store.fetch("#{table_name}_auditing_enabled", true)
+      end
+
+      def reset_audited_columns
+        @audited_columns = nil
+        @non_audited_columns = nil
       end
     end
   end
